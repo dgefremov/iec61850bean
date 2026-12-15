@@ -24,6 +24,9 @@ public final class Da extends AbstractDataAttribute {
   private boolean dchg = false;
   private boolean qchg = false;
   private boolean dupd = false;
+  private boolean dchgSpecified = false;
+  private boolean qchgSpecified = false;
+  private boolean dupdSpecified = false;
 
   public Da(Node xmlNode) throws SclParseException {
 
@@ -41,10 +44,13 @@ public final class Da extends AbstractDataAttribute {
           throw new SclParseException("Invalid Functional Constraint");
         }
       } else if (nodeName.equals("dchg")) {
+        dchgSpecified = true;
         dchg = "true".equals(node.getNodeValue());
       } else if (nodeName.equals("qchg")) {
+        qchgSpecified = true;
         qchg = "true".equals(node.getNodeValue());
       } else if (nodeName.equals("dupd")) {
+        dupdSpecified = true;
         dupd = "true".equals(node.getNodeValue());
       }
     }
@@ -68,5 +74,17 @@ public final class Da extends AbstractDataAttribute {
 
   public boolean isDupd() {
     return dupd;
+  }
+
+  public boolean isDchgSpecified() {
+    return dchgSpecified;
+  }
+
+  public boolean isQchgSpecified() {
+    return qchgSpecified;
+  }
+
+  public boolean isDupdSpecified() {
+    return dupdSpecified;
   }
 }

@@ -21,7 +21,7 @@ import java.util.List;
 
 public abstract class BasicDataAttribute extends FcModelNode {
 
-  final List<Urcb> chgRcbs;
+  List<Urcb> chgRcbs;
   final List<Urcb> dupdRcbs;
   BasicDataAttribute mirror;
   /** attribute value type */
@@ -62,7 +62,7 @@ public abstract class BasicDataAttribute extends FcModelNode {
   }
 
   public boolean getQchg() {
-    return dupd;
+    return dchg;
   }
 
   public BdaType getBasicType() {

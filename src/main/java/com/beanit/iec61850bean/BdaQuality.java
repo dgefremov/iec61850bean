@@ -13,11 +13,16 @@
  */
 package com.beanit.iec61850bean;
 
+import java.util.ArrayList;
+
 public final class BdaQuality extends BdaBitString {
 
   public BdaQuality(ObjectReference objectReference, Fc fc, String sAddr, boolean qchg) {
-    super(objectReference, fc, sAddr, 13, qchg, false);
+    super(objectReference, fc, sAddr, 13, false, false);
     this.qchg = qchg;
+    if (qchg) {
+      this.chgRcbs = new ArrayList<>();
+    }
     basicType = BdaType.QUALITY;
     setDefault();
   }
@@ -61,13 +66,11 @@ public final class BdaQuality extends BdaBitString {
     if (validity == Validity.QUESTIONABLE) {
       value[0] = (byte) (value[0] | 0xC0);
     } else if (validity == Validity.RESERVED) {
-      value[0] = (byte) (value[0] | 0x80);
-      value[0] = (byte) (value[0] & 0xbf);
+      value[0] = (byte) ((value[0] | 0x80) & ~0x40);
     } else if (validity == Validity.INVALID) {
-      value[0] = (byte) (value[0] & 0x7f);
-      value[0] = (byte) (value[0] | 0x40);
+      value[0] = (byte) ((value[0] & ~0x80) | 0x40);
     } else {
-      value[0] = (byte) (value[0] & 0x03);
+      value[0] = (byte) (value[0] & ~0xC0);
     }
   }
 
@@ -149,9 +152,9 @@ public final class BdaQuality extends BdaBitString {
 
   public void setInconsistent(boolean inconsistent) {
     if (inconsistent) {
-      value[1] = (byte) (value[0] | 0x80);
+      value[1] = (byte) (value[1] | 0x80);
     } else {
-      value[1] = (byte) (value[0] & 0x7f);
+      value[1] = (byte) (value[1] & ~0x80);
     }
   }
 
@@ -161,9 +164,9 @@ public final class BdaQuality extends BdaBitString {
 
   public void setInaccurate(boolean inaccurate) {
     if (inaccurate) {
-      value[1] = (byte) (value[0] | 0x40);
+      value[1] = (byte) (value[1] | 0x40);
     } else {
-      value[1] = (byte) (value[0] & 0xbf);
+      value[1] = (byte) (value[1] & ~0x40);
     }
   }
 
@@ -173,9 +176,9 @@ public final class BdaQuality extends BdaBitString {
 
   public void setSubstituted(boolean substituted) {
     if (substituted) {
-      value[1] = (byte) (value[0] | 0x20);
+      value[1] = (byte) (value[1] | 0x20);
     } else {
-      value[1] = (byte) (value[0] & 0xdf);
+      value[1] = (byte) (value[1] & ~0x20);
     }
   }
 
@@ -185,9 +188,9 @@ public final class BdaQuality extends BdaBitString {
 
   public void setTest(boolean test) {
     if (test) {
-      value[1] = (byte) (value[0] | 0x10);
+      value[1] = (byte) (value[1] | 0x10);
     } else {
-      value[1] = (byte) (value[0] & 0xef);
+      value[1] = (byte) (value[1] & ~0x10);
     }
   }
 
@@ -197,9 +200,9 @@ public final class BdaQuality extends BdaBitString {
 
   public void setOperatorBlocked(boolean operatorBlocked) {
     if (operatorBlocked) {
-      value[1] = (byte) (value[0] | 0x08);
+      value[1] = (byte) (value[1] | 0x08);
     } else {
-      value[1] = (byte) (value[0] & 0xf7);
+      value[1] = (byte) (value[1] & ~0x08);
     }
   }
 

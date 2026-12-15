@@ -16,8 +16,10 @@ package com.beanit.iec61850bean;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.beanit.asn1bean.ber.ReverseByteArrayOutputStream;
+import com.beanit.asn1bean.ber.types.BerBitString;
 import com.beanit.asn1bean.ber.types.BerInteger;
 import com.beanit.asn1bean.ber.types.BerNull;
+import com.beanit.asn1bean.ber.types.BerOctetString;
 import com.beanit.asn1bean.ber.types.string.BerVisibleString;
 import com.beanit.iec61850bean.internal.BerBoolean;
 import com.beanit.iec61850bean.internal.NamedThreadFactory;
@@ -40,6 +42,7 @@ import com.beanit.iec61850bean.internal.mms.asn1.GetNamedVariableListAttributesR
 import com.beanit.iec61850bean.internal.mms.asn1.GetVariableAccessAttributesRequest;
 import com.beanit.iec61850bean.internal.mms.asn1.GetVariableAccessAttributesResponse;
 import com.beanit.iec61850bean.internal.mms.asn1.Identifier;
+import com.beanit.iec61850bean.internal.mms.asn1.InformationReport;
 import com.beanit.iec61850bean.internal.mms.asn1.InitiateRequestPDU;
 import com.beanit.iec61850bean.internal.mms.asn1.InitiateResponsePDU;
 import com.beanit.iec61850bean.internal.mms.asn1.Integer16;
@@ -58,6 +61,8 @@ import com.beanit.iec61850bean.internal.mms.asn1.TypeDescription;
 import com.beanit.iec61850bean.internal.mms.asn1.TypeDescription.Structure;
 import com.beanit.iec61850bean.internal.mms.asn1.TypeDescription.Structure.Components;
 import com.beanit.iec61850bean.internal.mms.asn1.TypeSpecification;
+import com.beanit.iec61850bean.internal.mms.asn1.UnconfirmedPDU;
+import com.beanit.iec61850bean.internal.mms.asn1.UnconfirmedService;
 import com.beanit.iec61850bean.internal.mms.asn1.Unsigned32;
 import com.beanit.iec61850bean.internal.mms.asn1.VariableAccessSpecification;
 import com.beanit.iec61850bean.internal.mms.asn1.VariableDefs;
@@ -71,14 +76,24 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
+import java.util.Map;
+import java.util.Timer;
+import java.util.TimerTask;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -88,6 +103,8 @@ final class ServerAssociation {
   private static final Logger logger = LoggerFactory.getLogger(ServerAssociation.class);
 
   private static final WriteResponse.CHOICE writeSuccess = new WriteResponse.CHOICE();
+  private static final int MAX_BUFFERED_REPORTS = 1000;
+  private static final Map<Brcb, BrcbState> brcbStates = new IdentityHashMap<>();
   private static String[] mmsFcs = {
     "MX", "ST", "CO", "CF", "DC", "SP", "SG", "RP", "LG", "BR", "GO", "GS", "SV", "SE", "EX", "SR",
     "OR", "BL"
@@ -139,6 +156,39 @@ final class ServerAssociation {
       return mmsObjectName.getAaSpecific().toString();
     }
     return null;
+  }
+
+  private static BrcbState getBrcbState(Brcb brcb) {
+    synchronized (brcbStates) {
+      BrcbState state = brcbStates.get(brcb);
+      if (state == null) {
+        state = new BrcbState(brcb);
+        brcbStates.put(brcb, state);
+      }
+      return state;
+    }
+  }
+
+  private static byte[] encodeEntryId(long entryId) {
+    byte[] bytes = new byte[8];
+    long value = entryId;
+    for (int i = 7; i >= 0; i--) {
+      bytes[i] = (byte) (value & 0xff);
+      value >>>= 8;
+    }
+    return bytes;
+  }
+
+  private static long decodeEntryId(byte[] value) {
+    if (value == null) {
+      return 0;
+    }
+    long entryId = 0;
+    int length = Math.min(8, value.length);
+    for (int i = 0; i < length; i++) {
+      entryId = (entryId << 8) | (value[i] & 0xff);
+    }
+    return entryId;
   }
 
   public void handleNewAssociation(AcseAssociation acseAssociation, ByteBuffer associationRequest) {
@@ -391,6 +441,11 @@ final class ServerAssociation {
           rsvdUrcb.reserved = null;
           rsvdUrcb.getResv().setValue(false);
         }
+      }
+    }
+    synchronized (brcbStates) {
+      for (BrcbState state : brcbStates.values()) {
+        state.detach(this);
       }
     }
   }
@@ -1452,14 +1507,600 @@ final class ServerAssociation {
         }
       }
 
+    } else if (fc == Fc.BR) {
+
+      return handleBrcbWrite(modelNode, mmsData);
+
     } else {
 
       return null;
     }
   }
 
-  private int serviceErrorToMmsError(ServiceError e) {
+  private WriteResponse.CHOICE handleBrcbWrite(FcModelNode modelNode, Data mmsData) {
+    if (modelNode instanceof Brcb || !(modelNode.getParent() instanceof Brcb)) {
+      return brcbWriteFailure(3);
+    }
 
+    Brcb brcb = (Brcb) modelNode.getParent();
+    BrcbState state = getBrcbState(brcb);
+
+    FcModelNode valueCopy;
+    try {
+      valueCopy = (FcModelNode) modelNode.copy();
+      valueCopy.setValueFromMmsDataObj(mmsData);
+    } catch (ServiceError e) {
+      return brcbWriteFailure(serviceErrorToMmsError(e));
+    }
+
+    String nodeName = modelNode.getName();
+
+    synchronized (state) {
+      if (nodeName.equals("RptEna")) {
+        if (((BdaBoolean) valueCopy).getValue()) {
+          if (brcb.dataSet == null) {
+            logger.info("Client tried to enable BRCB even though there is no configured data set");
+            return brcbWriteFailure(3);
+          }
+          state.enable(this);
+          ((BdaBoolean) modelNode).setValue(true);
+        } else {
+          state.disable(this);
+          ((BdaBoolean) modelNode).setValue(false);
+        }
+        return writeSuccess;
+
+      } else if (nodeName.equals("ResvTms")) {
+        short resvTime = ((BdaInt16) valueCopy).getValue();
+        if (state.reservedBy == null || state.reservedBy == this) {
+          state.reservedBy = resvTime > 0 ? this : null;
+          ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
+          return writeSuccess;
+        }
+        return brcbWriteFailure(3);
+
+      } else if (nodeName.equals("PurgeBuf")) {
+        if (((BdaBoolean) valueCopy).getValue()) {
+          state.purge();
+        }
+        ((BdaBoolean) modelNode).setValue(false);
+        return writeSuccess;
+
+      } else if (nodeName.equals("EntryID")) {
+        state.applyEntryId(((BdaOctetString) valueCopy).getValue());
+        ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
+        return writeSuccess;
+
+      } else if (nodeName.equals("DatSet")) {
+        if (state.enabled || (state.reservedBy != null && state.reservedBy != this)) {
+          return brcbWriteFailure(3);
+        }
+        String dataSetReference =
+            ((BdaVisibleString) valueCopy).getStringValue().replace('$', '.');
+        if (dataSetReference.isEmpty()) {
+          brcb.dataSet = null;
+          ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
+          return writeSuccess;
+        }
+        DataSet dataSet = serverModel.getDataSet(dataSetReference);
+        if (dataSet == null) {
+          dataSet = nonPersistentDataSets.get(dataSetReference);
+        }
+        if (dataSet == null) {
+          logger.info("Client tried to set dataSetReference of BRCB to non existant data set.");
+          return brcbWriteFailure(3);
+        }
+        brcb.dataSet = dataSet;
+        ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
+        return writeSuccess;
+
+      } else if (nodeName.equals("OptFlds")) {
+        if (state.enabled || (state.reservedBy != null && state.reservedBy != this)) {
+          return brcbWriteFailure(3);
+        }
+        BdaOptFlds optFlds = (BdaOptFlds) valueCopy;
+        if (optFlds.isDataReference() || optFlds.isSegmentation()) {
+          logger.info("Client tried to write OptFlds with unsupported field set to true.");
+          return brcbWriteFailure(3);
+        }
+        ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
+        return writeSuccess;
+
+      } else if (nodeName.equals("RptID")
+          || nodeName.equals("BufTm")
+          || nodeName.equals("TrgOps")
+          || nodeName.equals("IntgPd")) {
+        if (state.enabled || (state.reservedBy != null && state.reservedBy != this)) {
+          return brcbWriteFailure(3);
+        }
+        ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
+        return writeSuccess;
+
+      } else if (nodeName.equals("GI")) {
+        if (state.enabled && brcb.getTrgOps().isGeneralInterrogation()) {
+          state.generalInterrogation();
+          ((BdaBoolean) modelNode).setValue(false);
+          return writeSuccess;
+        }
+        return brcbWriteFailure(3);
+      }
+
+      return brcbWriteFailure(3);
+    }
+  }
+
+  private static WriteResponse.CHOICE brcbWriteFailure(int mmsError) {
+    WriteResponse.CHOICE writeResponseChoice = new WriteResponse.CHOICE();
+    writeResponseChoice.setFailure(new DataAccessError((long) mmsError));
+    return writeResponseChoice;
+  }
+
+  private MMSpdu buildBrcbReport(Brcb brcb, BufferedReport report) {
+    if (brcb.dataSet == null) {
+      return null;
+    }
+
+    BdaOptFlds optFlds = brcb.getOptFlds();
+
+    InformationReport.ListOfAccessResult listOfAccessResult =
+        new InformationReport.ListOfAccessResult();
+    List<AccessResult> accessResults = listOfAccessResult.getAccessResult();
+
+    AccessResult accessResult = new AccessResult();
+    accessResult.setSuccess(brcb.getRptId().getMmsDataObj());
+    accessResults.add(accessResult);
+
+    accessResult = new AccessResult();
+    accessResult.setSuccess(optFlds.getMmsDataObj());
+    accessResults.add(accessResult);
+
+    if (optFlds.isSequenceNumber()) {
+      Data data = new Data();
+      data.setUnsigned(new BerInteger(report.sqNum));
+      accessResult = new AccessResult();
+      accessResult.setSuccess(data);
+      accessResults.add(accessResult);
+    }
+
+    if (optFlds.isReportTimestamp()) {
+      BdaEntryTime entryTime = new BdaEntryTime(null, null, null, false, false);
+      entryTime.setTimestamp(report.timeOfEntry);
+      accessResult = new AccessResult();
+      accessResult.setSuccess(entryTime.getMmsDataObj());
+      accessResults.add(accessResult);
+    }
+
+    if (optFlds.isDataSetName()) {
+      accessResult = new AccessResult();
+      accessResult.setSuccess(brcb.getDatSet().getMmsDataObj());
+      accessResults.add(accessResult);
+    }
+
+    if (optFlds.isBufferOverflow()) {
+      Data data = new Data();
+      data.setBool(new BerBoolean(report.bufOvfl));
+      accessResult = new AccessResult();
+      accessResult.setSuccess(data);
+      accessResults.add(accessResult);
+    }
+
+    if (optFlds.isEntryId()) {
+      Data data = new Data();
+      data.setOctetString(new BerOctetString(encodeEntryId(report.entryId)));
+      accessResult = new AccessResult();
+      accessResult.setSuccess(data);
+      accessResults.add(accessResult);
+    }
+
+    if (optFlds.isConfigRevision()) {
+      accessResult = new AccessResult();
+      accessResult.setSuccess(brcb.getConfRev().getMmsDataObj());
+      accessResults.add(accessResult);
+    }
+
+    List<FcModelNode> dataSetMembers = brcb.dataSet.getMembers();
+    int dataSetSize = dataSetMembers.size();
+
+    byte[] inclusionStringArray = new byte[(dataSetSize - 1) / 8 + 1];
+    for (int i = 0; i < dataSetSize; i++) {
+      if (report.reasons.containsKey(dataSetMembers.get(i))) {
+        inclusionStringArray[i / 8] = (byte) (inclusionStringArray[i / 8] | 1 << (7 - i % 8));
+      }
+    }
+
+    Data inclusionData = new Data();
+    inclusionData.setBitString(new BerBitString(inclusionStringArray, dataSetSize));
+    accessResult = new AccessResult();
+    accessResult.setSuccess(inclusionData);
+    accessResults.add(accessResult);
+
+    for (FcModelNode dataSetMember : dataSetMembers) {
+      if (report.reasons.containsKey(dataSetMember)) {
+        accessResult = new AccessResult();
+        accessResult.setSuccess(dataSetMember.getMmsDataObj());
+        accessResults.add(accessResult);
+      }
+    }
+
+    if (optFlds.isReasonForInclusion()) {
+      for (FcModelNode dataSetMember : dataSetMembers) {
+        BdaReasonForInclusion reasonForInclusion = report.reasons.get(dataSetMember);
+        if (reasonForInclusion != null) {
+          accessResult = new AccessResult();
+          accessResult.setSuccess(reasonForInclusion.getMmsDataObj());
+          accessResults.add(accessResult);
+        }
+      }
+    }
+
+    ObjectName objectName = new ObjectName();
+    objectName.setVmdSpecific(new Identifier("RPT".getBytes(UTF_8)));
+
+    VariableAccessSpecification varAccSpec = new VariableAccessSpecification();
+    varAccSpec.setVariableListName(objectName);
+
+    InformationReport infoReport = new InformationReport();
+    infoReport.setVariableAccessSpecification(varAccSpec);
+    infoReport.setListOfAccessResult(listOfAccessResult);
+
+    UnconfirmedService unconfirmedService = new UnconfirmedService();
+    unconfirmedService.setInformationReport(infoReport);
+
+    UnconfirmedPDU unconfirmedPDU = new UnconfirmedPDU();
+    unconfirmedPDU.setService(unconfirmedService);
+
+    MMSpdu mmsPdu = new MMSpdu();
+    mmsPdu.setUnconfirmedPDU(unconfirmedPDU);
+
+    return mmsPdu;
+  }
+
+  private static final class BufferedReport {
+
+    final long entryId;
+    final short sqNum;
+    final long timeOfEntry;
+    final Map<FcModelNode, BdaReasonForInclusion> reasons;
+    boolean bufOvfl;
+
+    BufferedReport(
+        long entryId,
+        short sqNum,
+        long timeOfEntry,
+        Map<FcModelNode, BdaReasonForInclusion> reasons) {
+      this.entryId = entryId;
+      this.sqNum = sqNum;
+      this.timeOfEntry = timeOfEntry;
+      this.reasons = reasons;
+    }
+  }
+
+  private static final class BufferedReportListener extends Urcb {
+
+    private final BrcbState state;
+
+    BufferedReportListener(BrcbState state) {
+      super(state.brcb.getReference(), new ArrayList<FcModelNode>());
+      this.state = state;
+    }
+
+    @Override
+    public BdaTriggerConditions getTrgOps() {
+      return state.brcb.getTrgOps();
+    }
+
+    @Override
+    void report(BasicDataAttribute bda, boolean dchg, boolean qchg, boolean dupd) {
+      state.onEvent(bda, dchg, qchg, dupd);
+    }
+  }
+
+  private static final class BrcbState {
+
+    final Brcb brcb;
+    final LinkedHashMap<FcModelNode, BdaReasonForInclusion> pendingReasons = new LinkedHashMap<>();
+    final Deque<BufferedReport> bufferedReports = new ArrayDeque<>();
+    ServerAssociation association;
+    ServerAssociation reservedBy;
+    boolean enabled;
+    BufferedReportListener listener;
+    ScheduledFuture<?> bufTmFuture;
+    Timer integrityTimer;
+    long entryIdCounter;
+    boolean overflow;
+
+    BrcbState(Brcb brcb) {
+      this.brcb = brcb;
+    }
+
+    synchronized void enable(ServerAssociation association) {
+      this.association = association;
+      if (listener == null) {
+        listener = new BufferedReportListener(this);
+      }
+      if (!enabled) {
+        registerListener();
+        enabled = true;
+      }
+      brcb.getRptEna().setValue(true);
+      startIntegrityTimer();
+      snapshotPendingReasons();
+      trySend();
+    }
+
+    synchronized void disable(ServerAssociation association) {
+      enabled = false;
+      unregisterListener();
+      cancelTimers();
+      if (this.association == association) {
+        this.association = null;
+      }
+    }
+
+    synchronized void detach(ServerAssociation association) {
+      cancelTimers();
+      if (this.association == association) {
+        this.association = null;
+      }
+      if (reservedBy == association) {
+        reservedBy = null;
+      }
+    }
+
+    synchronized void purge() {
+      bufferedReports.clear();
+      pendingReasons.clear();
+      overflow = false;
+      cancelBufferTimeTimer();
+      brcb.getEntryId().setValue(new byte[8]);
+    }
+
+    synchronized void applyEntryId(byte[] entryId) {
+      long requestedEntryId = decodeEntryId(entryId);
+      while (!bufferedReports.isEmpty()
+          && bufferedReports.peekFirst().entryId <= requestedEntryId) {
+        bufferedReports.pollFirst();
+      }
+    }
+
+    synchronized void onEvent(BasicDataAttribute bda, boolean dchg, boolean qchg, boolean dupd) {
+      if (!enabled || brcb.dataSet == null) {
+        return;
+      }
+
+      FcModelNode memberFound = null;
+      FcModelNode fcModelNode = bda;
+      while (memberFound == null) {
+        for (FcModelNode member : brcb.dataSet) {
+          if (member == fcModelNode) {
+            memberFound = fcModelNode;
+            break;
+          }
+        }
+        if (memberFound != null) {
+          break;
+        }
+        if (!(fcModelNode.parent instanceof FcModelNode)) {
+          return;
+        }
+        fcModelNode = (FcModelNode) fcModelNode.parent;
+      }
+
+      BdaReasonForInclusion reasonForInclusion = pendingReasons.get(memberFound);
+      if (reasonForInclusion == null) {
+        reasonForInclusion = new BdaReasonForInclusion(null);
+        pendingReasons.put(memberFound, reasonForInclusion);
+      }
+
+      if (dchg) {
+        reasonForInclusion.setDataChange(true);
+      }
+      if (dupd) {
+        reasonForInclusion.setDataUpdate(true);
+      } else if (qchg) {
+        reasonForInclusion.setQualityChange(true);
+      }
+
+      if (association != null && bufTmFuture == null) {
+        ServerAssociation currentAssociation = association;
+        long bufferTime = brcb.getBufTm().getValue();
+        try {
+          bufTmFuture =
+              currentAssociation.executor.schedule(
+                  new Runnable() {
+                    @Override
+                    public void run() {
+                      synchronized (BrcbState.this) {
+                        bufTmFuture = null;
+                        snapshotPendingReasons();
+                        trySend();
+                      }
+                    }
+                  },
+                  bufferTime,
+                  TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+          snapshotPendingReasons();
+        }
+      }
+    }
+
+    synchronized void generalInterrogation() {
+      if (!enabled || brcb.dataSet == null) {
+        return;
+      }
+      LinkedHashMap<FcModelNode, BdaReasonForInclusion> reasons = new LinkedHashMap<>();
+      for (FcModelNode member : brcb.dataSet) {
+        BdaReasonForInclusion reasonForInclusion = new BdaReasonForInclusion(null);
+        reasonForInclusion.setGeneralInterrogation(true);
+        reasons.put(member, reasonForInclusion);
+      }
+      createEntry(reasons);
+      trySend();
+    }
+
+    private void integrityReport() {
+      if (brcb.dataSet == null) {
+        return;
+      }
+      LinkedHashMap<FcModelNode, BdaReasonForInclusion> reasons = new LinkedHashMap<>();
+      for (FcModelNode member : brcb.dataSet) {
+        BdaReasonForInclusion reasonForInclusion = new BdaReasonForInclusion(null);
+        reasonForInclusion.setIntegrity(true);
+        reasons.put(member, reasonForInclusion);
+      }
+      createEntry(reasons);
+    }
+
+    private void createEntry(Map<FcModelNode, BdaReasonForInclusion> reasons) {
+      long entryId = ++entryIdCounter;
+      long timeOfEntry = System.currentTimeMillis();
+      short sqNum = brcb.getSqNum().getValue();
+      brcb.getSqNum().setValue((short) (sqNum + 1));
+      brcb.getEntryId().setValue(encodeEntryId(entryId));
+      brcb.getTimeOfEntry().setTimestamp(timeOfEntry);
+      enqueue(new BufferedReport(entryId, sqNum, timeOfEntry, reasons));
+    }
+
+    private void enqueue(BufferedReport report) {
+      while (bufferedReports.size() >= MAX_BUFFERED_REPORTS) {
+        bufferedReports.pollFirst();
+        overflow = true;
+      }
+      if (overflow) {
+        report.bufOvfl = true;
+        overflow = false;
+      }
+      bufferedReports.addLast(report);
+    }
+
+    private void snapshotPendingReasons() {
+      if (pendingReasons.isEmpty()) {
+        return;
+      }
+      LinkedHashMap<FcModelNode, BdaReasonForInclusion> reasons =
+          new LinkedHashMap<>(pendingReasons);
+      pendingReasons.clear();
+      createEntry(reasons);
+    }
+
+    private void trySend() {
+      if (!enabled || association == null) {
+        return;
+      }
+      ServerAssociation currentAssociation = association;
+      while (!bufferedReports.isEmpty()) {
+        BufferedReport report = bufferedReports.peekFirst();
+        MMSpdu mmsPdu = currentAssociation.buildBrcbReport(brcb, report);
+        if (mmsPdu == null) {
+          bufferedReports.pollFirst();
+          continue;
+        }
+        if (!currentAssociation.sendAnMmsPdu(mmsPdu)) {
+          return;
+        }
+        bufferedReports.pollFirst();
+      }
+    }
+
+    private void registerListener() {
+      if (brcb.dataSet == null) {
+        return;
+      }
+      for (FcModelNode dataSetMember : brcb.dataSet) {
+        for (BasicDataAttribute bda : dataSetMember.getBasicDataAttributes()) {
+          if (bda.dchg && brcb.getTrgOps().isDataChange() && bda.chgRcbs != null) {
+            synchronized (bda.chgRcbs) {
+              if (!bda.chgRcbs.contains(listener)) {
+                bda.chgRcbs.add(listener);
+              }
+            }
+          } else if (bda.qchg && brcb.getTrgOps().isQualityChange() && bda.chgRcbs != null) {
+            synchronized (bda.chgRcbs) {
+              if (!bda.chgRcbs.contains(listener)) {
+                bda.chgRcbs.add(listener);
+              }
+            }
+          }
+          if (bda.dupd && brcb.getTrgOps().isDataUpdate() && bda.dupdRcbs != null) {
+            synchronized (bda.dupdRcbs) {
+              if (!bda.dupdRcbs.contains(listener)) {
+                bda.dupdRcbs.add(listener);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    private void unregisterListener() {
+      if (brcb.dataSet == null || listener == null) {
+        return;
+      }
+      for (FcModelNode dataSetMember : brcb.dataSet) {
+        for (BasicDataAttribute bda : dataSetMember.getBasicDataAttributes()) {
+          if (bda.chgRcbs != null) {
+            synchronized (bda.chgRcbs) {
+              bda.chgRcbs.remove(listener);
+            }
+          }
+          if (bda.dupdRcbs != null) {
+            synchronized (bda.dupdRcbs) {
+              bda.dupdRcbs.remove(listener);
+            }
+          }
+        }
+      }
+    }
+
+    private void startIntegrityTimer() {
+      cancelIntegrityTimer();
+      if (!brcb.getTrgOps().isIntegrity()) {
+        return;
+      }
+      long integrityPeriod = brcb.getIntgPd().getValue();
+      if (integrityPeriod < 10) {
+        return;
+      }
+      integrityTimer = new Timer();
+      integrityTimer.schedule(
+          new TimerTask() {
+            @Override
+            public void run() {
+              synchronized (BrcbState.this) {
+                if (!enabled || association == null) {
+                  return;
+                }
+                integrityReport();
+                trySend();
+              }
+            }
+          },
+          integrityPeriod,
+          integrityPeriod);
+    }
+
+    private void cancelTimers() {
+      cancelBufferTimeTimer();
+      cancelIntegrityTimer();
+    }
+
+    private void cancelBufferTimeTimer() {
+      if (bufTmFuture != null) {
+        bufTmFuture.cancel(false);
+        bufTmFuture = null;
+      }
+    }
+
+    private void cancelIntegrityTimer() {
+      if (integrityTimer != null) {
+        integrityTimer.cancel();
+        integrityTimer = null;
+      }
+    }
+  }
+
+  private int serviceErrorToMmsError(ServiceError e) {
     switch (e.getErrorCode()) {
       case ServiceError.FAILED_DUE_TO_SERVER_CONSTRAINT:
         return 1;

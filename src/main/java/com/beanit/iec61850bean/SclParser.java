@@ -821,6 +821,29 @@ public class SclParser {
     return new Array(new ObjectReference(ref), fc, arrayItems);
   }
 
+  /**
+   * Determines whether a data attribute should trigger data change reports when the SCL file does
+   * not explicitly declare the dchg, qchg or dupd attributes. Many vendor CID files omit these
+   * attributes for standard process values (e.g. SPS.stVal), which would otherwise prevent the
+   * server from sending reports.
+   */
+  private static boolean isDataChangeTrigger(String bType, Fc fc) {
+    if (fc != Fc.ST && fc != Fc.MX) {
+      return false;
+    }
+    switch (bType) {
+      case "Timestamp":
+      case "Quality":
+      case "Struct":
+      case "Check":
+      case "EntryTime":
+      case "Originator":
+        return false;
+      default:
+        return true;
+    }
+  }
+
   /** returns a ConstructedDataAttribute or BasicDataAttribute */
   private FcModelNode createDataAttribute(
       String ref,
@@ -832,14 +855,27 @@ public class SclParser {
       boolean qchg)
       throws SclParseException {
 
+    boolean dchgSpecified = false;
+    boolean qchgSpecified = false;
+
     if (dattr instanceof Da) {
       Da dataAttribute = (Da) dattr;
       dchg = dataAttribute.isDchg();
       dupd = dataAttribute.isDupd();
       qchg = dataAttribute.isQchg();
+      dchgSpecified = dataAttribute.isDchgSpecified();
+      qchgSpecified = dataAttribute.isQchgSpecified();
     }
 
     String bType = dattr.getbType();
+
+    if (!dchg && !dupd && !qchg) {
+      if (!qchgSpecified && bType.equals("Quality")) {
+        qchg = true;
+      } else if (!dchgSpecified && isDataChangeTrigger(bType, fc)) {
+        dchg = true;
+      }
+    }
 
     if (bType.equals("Struct")) {
       DaType datype = typeDefinitions.getDaType(dattr.getType());

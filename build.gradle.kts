@@ -21,7 +21,7 @@ val sonatypeStagingProfileId: String? by project
 
 //----------- project specific configuration start --------------------
 
-val cfgVersion = "1.9.1-SNAPSHOT"
+val cfgVersion = "1.9.1"
 val cfgGroup = "com.beanit"
 val cfgCopyToRoot = false
 val cfgSignPom = true
@@ -263,6 +263,9 @@ configure(repositoryProjects) {
     }
     if (cfgSignPom) {
         signing {
+            setRequired {
+                !gradle.taskGraph.allTasks.any { it is PublishToMavenLocal }
+            }
             sign(publishing.publications["mavenJava"])
         }
     }
