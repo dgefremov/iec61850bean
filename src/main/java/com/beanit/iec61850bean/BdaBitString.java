@@ -40,7 +40,7 @@ public abstract class BdaBitString extends BasicDataAttribute {
   }
 
   public void setValue(byte[] value) {
-    if (value.length != ((maxNumBits - 1) / 8 + 1)) {
+    if (value == null || value.length != ((maxNumBits - 1) / 8 + 1)) {
       throw new IllegalArgumentException("value does not have correct length.");
     }
     this.value = value;
@@ -48,11 +48,7 @@ public abstract class BdaBitString extends BasicDataAttribute {
 
   @Override
   public void setValueFrom(BasicDataAttribute bda) {
-    byte[] srcValue = ((BdaBitString) bda).getValue();
-    if (value.length != srcValue.length) {
-      value = new byte[srcValue.length];
-    }
-    System.arraycopy(srcValue, 0, value, 0, srcValue.length);
+    setValue(((BdaBitString) bda).getValue());
   }
 
   public int getMaxNumBits() {
@@ -86,13 +82,16 @@ public abstract class BdaBitString extends BasicDataAttribute {
               + ">"
               + maxNumBits);
     }
-    value = data.getBitString().value;
+    byte[] valueCopy = new byte[(maxNumBits - 1) / 8 + 1];
+    byte[] srcValue = data.getBitString().value;
+    System.arraycopy(srcValue, 0, valueCopy, 0, Math.min(srcValue.length, valueCopy.length));
+    value = valueCopy;
   }
 
   @Override
   TypeDescription getMmsTypeSpec() {
     TypeDescription typeDescription = new TypeDescription();
-    typeDescription.setBitString(new Integer32(maxNumBits * -1));
+    typeDescription.setBitString(new Integer32(-(long) maxNumBits));
     return typeDescription;
   }
 

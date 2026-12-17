@@ -50,10 +50,13 @@ public abstract class FcModelNode extends ModelNode {
       association.selects.add(this);
     }
 
-    ModelNode sboTimeoutNode =
-        association.serverModel.findModelNode(objectReference, Fc.CF).getChild("sboTimeout");
+    ModelNode cfcNode = association.serverModel.findModelNode(objectReference, Fc.CF);
+    ModelNode sboTimeoutNode = cfcNode == null ? null : cfcNode.getChild("sboTimeout");
 
     if (sboTimeoutNode == null) {
+      return true;
+    }
+    if (!(sboTimeoutNode instanceof BdaInt32U)) {
       return true;
     }
 

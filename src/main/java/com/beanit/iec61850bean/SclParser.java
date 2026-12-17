@@ -834,13 +834,55 @@ public class SclParser {
     switch (bType) {
       case "Timestamp":
       case "Quality":
-      case "Struct":
       case "Check":
       case "EntryTime":
       case "Originator":
         return false;
       default:
         return true;
+    }
+  }
+
+  private static final class TriggerFlags {
+
+    final boolean dchg;
+    final boolean dupd;
+    final boolean qchg;
+
+    TriggerFlags(boolean dchg, boolean dupd, boolean qchg) {
+      this.dchg = dchg;
+      this.dupd = dupd;
+      this.qchg = qchg;
+    }
+  }
+
+  private static TriggerFlags getTriggerFlags(Da dataAttribute, Fc fc) {
+    boolean dchg = dataAttribute.isDchg();
+    boolean dupd = dataAttribute.isDupd();
+    boolean qchg = dataAttribute.isQchg();
+
+    if (!dchg && !dupd && !qchg) {
+      String bType = dataAttribute.getbType();
+      if (!dataAttribute.isQchgSpecified() && bType.equals("Quality")) {
+        qchg = true;
+      } else if (!dataAttribute.isDchgSpecified() && isDataChangeTrigger(bType, fc)) {
+        dchg = true;
+      }
+    }
+
+    return new TriggerFlags(dchg, dupd, qchg);
+  }
+
+  private static int getEnumOrdinal(String value, EnumType enumType) throws SclParseException {
+    try {
+      return Integer.parseInt(value.trim());
+    } catch (NumberFormatException e) {
+      for (EnumVal enumVal : enumType.getValues()) {
+        if (value.equals(enumVal.getId())) {
+          return enumVal.getOrd();
+        }
+      }
+      throw new SclParseException("unknown enum value: " + value);
     }
   }
 
@@ -855,26 +897,15 @@ public class SclParser {
       boolean qchg)
       throws SclParseException {
 
-    boolean dchgSpecified = false;
-    boolean qchgSpecified = false;
-
-    if (dattr instanceof Da) {
-      Da dataAttribute = (Da) dattr;
-      dchg = dataAttribute.isDchg();
-      dupd = dataAttribute.isDupd();
-      qchg = dataAttribute.isQchg();
-      dchgSpecified = dataAttribute.isDchgSpecified();
-      qchgSpecified = dataAttribute.isQchgSpecified();
-    }
-
     String bType = dattr.getbType();
 
-    if (!dchg && !dupd && !qchg) {
-      if (!qchgSpecified && bType.equals("Quality")) {
-        qchg = true;
-      } else if (!dchgSpecified && isDataChangeTrigger(bType, fc)) {
-        dchg = true;
-      }
+    if (dattr instanceof Da) {
+      TriggerFlags flags = getTriggerFlags((Da) dattr, fc);
+      dchg = flags.dchg;
+      dupd = flags.dupd;
+      qchg = flags.qchg;
+    } else if (bType.equals("Quality") && !qchg) {
+      qchg = true;
     }
 
     if (bType.equals("Struct")) {
@@ -915,6 +946,15 @@ public class SclParser {
         // insert value from DA element
         val = dattr.value;
       }
+    }
+
+    if (val != null
+        && val.trim().isEmpty()
+        && !bType.startsWith("VisString")
+        && !bType.startsWith("Unicode")
+        && !bType.startsWith("Octet")
+        && !bType.equals("ObjRef")) {
+      val = null;
     }
 
     if (bType.equals("BOOLEAN")) {
@@ -1064,11 +1104,6 @@ public class SclParser {
               Integer.parseInt(dattr.getbType().substring(5)),
               dchg,
               dupd);
-      if (val != null) {
-        // TODO
-        // throw new SclParseException("parsing configured value for octet string is not supported
-        // yet.");
-      }
       return bda;
     } else if (bType.equals("Quality")) {
       return new BdaQuality(new ObjectReference(ref), fc, sAddr, qchg);
@@ -1110,25 +1145,13 @@ public class SclParser {
       if (enumType.max > 127 || enumType.min < -128) {
         BdaInt16 bda = new BdaInt16(new ObjectReference(ref), fc, sAddr, dchg, dupd);
         if (val != null) {
-          for (EnumVal enumVal : enumType.getValues()) {
-            if (val.equals(enumVal.getId())) {
-              bda.setValue((short) enumVal.getOrd());
-              return bda;
-            }
-          }
-          throw new SclParseException("unknown enum value: " + val);
+          bda.setValue((short) getEnumOrdinal(val, enumType));
         }
         return bda;
       } else {
         BdaInt8 bda = new BdaInt8(new ObjectReference(ref), fc, sAddr, dchg, dupd);
         if (val != null) {
-          for (EnumVal enumVal : enumType.getValues()) {
-            if (val.equals(enumVal.getId())) {
-              bda.setValue((byte) enumVal.getOrd());
-              return bda;
-            }
-          }
-          throw new SclParseException("unknown enum value: " + val);
+          bda.setValue((byte) getEnumOrdinal(val, enumType));
         }
         return bda;
       }

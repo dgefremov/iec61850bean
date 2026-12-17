@@ -18,6 +18,8 @@ import java.util.List;
 
 public class Brcb extends Rcb {
 
+  Object serverState;
+
   public Brcb(ObjectReference objectReference, List<FcModelNode> children) {
     super(objectReference, Fc.BR, children);
   }

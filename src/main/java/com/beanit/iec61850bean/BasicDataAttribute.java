@@ -62,7 +62,7 @@ public abstract class BasicDataAttribute extends FcModelNode {
   }
 
   public boolean getQchg() {
-    return dchg;
+    return qchg;
   }
 
   public BdaType getBasicType() {

@@ -22,8 +22,8 @@ import org.w3c.dom.NodeList;
 public final class EnumType extends AbstractType {
 
   public List<EnumVal> values;
-  public int max = 0;
-  public int min = 0;
+  public int max = Integer.MIN_VALUE;
+  public int min = Integer.MAX_VALUE;
 
   public EnumType(Node xmlNode) throws SclParseException {
     super(xmlNode);

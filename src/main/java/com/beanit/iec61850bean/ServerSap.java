@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Timer;
 import javax.net.ServerSocketFactory;
@@ -49,6 +50,7 @@ public final class ServerSap {
   private int proposedMaxServOutstandingCalled = 5;
   private int proposedDataStructureNestingLevel = 10;
   private int maxAssociations = 100;
+  private int messageFragmentTimeout = 60000;
   private ServerAcseSap acseSap;
   private int port = 102;
   private int backlog = 0;
@@ -174,7 +176,10 @@ public final class ServerSap {
    * @param timeout the message fragment timeout in milliseconds. The default is 60000.
    */
   public void setMessageFragmentTimeout(int timeout) {
-    acseSap.serverTSap.setMessageFragmentTimeout(timeout);
+    messageFragmentTimeout = timeout;
+    if (acseSap != null) {
+      acseSap.serverTSap.setMessageFragmentTimeout(timeout);
+    }
   }
 
   /**
@@ -271,6 +276,7 @@ public final class ServerSap {
     acseSap =
         new ServerAcseSap(port, backlog, bindAddr, new AcseListener(this), serverSocketFactory);
     acseSap.serverTSap.setMaxConnections(maxAssociations);
+    acseSap.serverTSap.setMessageFragmentTimeout(messageFragmentTimeout);
     this.serverEventListener = serverEventListener;
     listening = true;
     acseSap.startListening();
@@ -278,7 +284,10 @@ public final class ServerSap {
 
   /** Stops listening for new connections and closes all existing connections/associations. */
   public void stop() {
-    acseSap.stopListening();
+    if (acseSap != null) {
+      acseSap.stopListening();
+      acseSap = null;
+    }
     synchronized (associations) {
       listening = false;
       for (ServerAssociation association : associations) {
@@ -286,8 +295,11 @@ public final class ServerSap {
       }
       associations.clear();
     }
-    timer.cancel();
-    timer.purge();
+    if (timer != null) {
+      timer.cancel();
+      timer.purge();
+      timer = null;
+    }
   }
 
   void connectionIndication(AcseAssociation acseAssociation, ByteBuffer psdu) {
@@ -328,41 +340,36 @@ public final class ServerSap {
   public void setValues(List<BasicDataAttribute> bdas) {
     synchronized (serverModel) {
       for (BasicDataAttribute bda : bdas) {
-        // if (bda.getFunctionalConstraint() != FunctionalConstraint.ST) {
-        // logger.debug("fc:" + bda.getFunctionalConstraint());
-        // throw new IllegalArgumentException(
-        // "One can only set values of BDAs with Functional Constraint ST(status)");
-        // }
-
         BasicDataAttribute bdaMirror = bda.mirror;
+        if (bdaMirror == null) {
+          continue;
+        }
 
-        if (bdaMirror.dchg && bdaMirror.chgRcbs.size() != 0 && !bda.equals(bdaMirror)) {
-          bdaMirror.setValueFrom(bda);
+        boolean changed = bda != bdaMirror;
+        bdaMirror.setValueFrom(bda);
+        if (!changed) {
+          continue;
+        }
+
+        LinkedHashSet<Urcb> rcbs = new LinkedHashSet<>();
+        if (bdaMirror.chgRcbs != null && (bdaMirror.dchg || bdaMirror.qchg)) {
           synchronized (bdaMirror.chgRcbs) {
-            for (Urcb urcb : bdaMirror.chgRcbs) {
-              if (bdaMirror.dupd && urcb.getTrgOps().isDataUpdate()) {
-                urcb.report(bdaMirror, true, false, true);
-              } else {
-                urcb.report(bdaMirror, true, false, false);
-              }
-            }
+            rcbs.addAll(bdaMirror.chgRcbs);
           }
-        } else if (bdaMirror.dupd && bdaMirror.dupdRcbs.size() != 0) {
-          bdaMirror.setValueFrom(bda);
+        }
+        if (bdaMirror.dupdRcbs != null && bdaMirror.dupd) {
           synchronized (bdaMirror.dupdRcbs) {
-            for (Urcb urcb : bdaMirror.dupdRcbs) {
-              urcb.report(bdaMirror, false, false, true);
-            }
+            rcbs.addAll(bdaMirror.dupdRcbs);
           }
-        } else if (bdaMirror.qchg && bdaMirror.chgRcbs.size() != 0 && !bda.equals(bdaMirror)) {
-          bdaMirror.setValueFrom(bda);
-          synchronized (bdaMirror.chgRcbs) {
-            for (Urcb urcb : bdaMirror.chgRcbs) {
-              urcb.report(bdaMirror, false, true, false);
-            }
+        }
+
+        for (Urcb rcb : rcbs) {
+          boolean dchg = bdaMirror.dchg && rcb.getTrgOps().isDataChange();
+          boolean qchg = bdaMirror.qchg && rcb.getTrgOps().isQualityChange();
+          boolean dupd = bdaMirror.dupd && rcb.getTrgOps().isDataUpdate();
+          if (dchg || qchg || dupd) {
+            rcb.report(bdaMirror, dchg, qchg, dupd);
           }
-        } else {
-          bdaMirror.setValueFrom(bda);
         }
       }
     }

@@ -42,7 +42,7 @@ public final class BdaOctetString extends BasicDataAttribute {
   }
 
   public void setValue(byte[] value) {
-    if (value != null && value.length > maxLength) {
+    if (value == null || value.length > maxLength) {
       throw new IllegalArgumentException(
           "OCTET_STRING value size exceeds maxLength of " + maxLength);
     }
@@ -51,11 +51,7 @@ public final class BdaOctetString extends BasicDataAttribute {
 
   @Override
   public void setValueFrom(BasicDataAttribute bda) {
-    byte[] srcValue = ((BdaOctetString) bda).getValue();
-    if (value.length != srcValue.length) {
-      value = new byte[srcValue.length];
-    }
-    System.arraycopy(srcValue, 0, value, 0, srcValue.length);
+    setValue(((BdaOctetString) bda).getValue());
   }
 
   public int getMaxLength() {
@@ -93,13 +89,17 @@ public final class BdaOctetString extends BasicDataAttribute {
     if (data.getOctetString() == null) {
       throw new ServiceError(ServiceError.TYPE_CONFLICT, "expected type: octet_string");
     }
-    value = data.getOctetString().value;
+    try {
+      setValue(data.getOctetString().value);
+    } catch (IllegalArgumentException e) {
+      throw new ServiceError(ServiceError.TYPE_CONFLICT, e.getMessage());
+    }
   }
 
   @Override
   TypeDescription getMmsTypeSpec() {
     TypeDescription typeDescription = new TypeDescription();
-    typeDescription.setOctetString(new Integer32(maxLength * -1));
+    typeDescription.setOctetString(new Integer32(-(long) maxLength));
     return typeDescription;
   }
 

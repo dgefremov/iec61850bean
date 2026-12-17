@@ -56,11 +56,7 @@ public final class BdaVisibleString extends BasicDataAttribute {
 
   @Override
   public void setValueFrom(BasicDataAttribute bda) {
-    byte[] srcValue = ((BdaVisibleString) bda).getValue();
-    if (value.length != srcValue.length) {
-      value = new byte[srcValue.length];
-    }
-    System.arraycopy(srcValue, 0, value, 0, srcValue.length);
+    setValue(((BdaVisibleString) bda).getValue());
   }
 
   public int getMaxLength() {
@@ -102,13 +98,17 @@ public final class BdaVisibleString extends BasicDataAttribute {
     if (data.getVisibleString() == null) {
       throw new ServiceError(ServiceError.TYPE_CONFLICT, "expected type: visible_string");
     }
-    value = data.getVisibleString().value;
+    try {
+      setValue(data.getVisibleString().value);
+    } catch (IllegalArgumentException e) {
+      throw new ServiceError(ServiceError.TYPE_CONFLICT, e.getMessage());
+    }
   }
 
   @Override
   TypeDescription getMmsTypeSpec() {
     TypeDescription typeDescription = new TypeDescription();
-    typeDescription.setVisibleString(new Integer32(maxLength * -1));
+    typeDescription.setVisibleString(new Integer32(-(long) maxLength));
     return typeDescription;
   }
 

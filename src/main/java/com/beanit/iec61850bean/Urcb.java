@@ -60,25 +60,35 @@ public class Urcb extends Rcb {
 
   void enable() {
 
+    if (enabled) {
+      return;
+    }
+
     for (FcModelNode dataSetMember : dataSet) {
       for (BasicDataAttribute bda : dataSetMember.getBasicDataAttributes()) {
         if (bda.dchg) {
           if (getTrgOps().isDataChange()) {
             synchronized (bda.chgRcbs) {
-              bda.chgRcbs.add(this);
+              if (!bda.chgRcbs.contains(this)) {
+                bda.chgRcbs.add(this);
+              }
             }
           }
         } else if (bda.qchg) {
           if (getTrgOps().isQualityChange()) {
             synchronized (bda.chgRcbs) {
-              bda.chgRcbs.add(this);
+              if (!bda.chgRcbs.contains(this)) {
+                bda.chgRcbs.add(this);
+              }
             }
           }
         }
         if (bda.dupd) {
           if (getTrgOps().isDataUpdate()) {
             synchronized (bda.dupdRcbs) {
-              bda.dupdRcbs.add(this);
+              if (!bda.dupdRcbs.contains(this)) {
+                bda.dupdRcbs.add(this);
+              }
             }
           }
         }
@@ -86,6 +96,9 @@ public class Urcb extends Rcb {
     }
 
     if (getTrgOps().isIntegrity() && !(getIntgPd().getValue() < 10l)) {
+      if (integrityTimer != null) {
+        integrityTimer.cancel();
+      }
       integrityTimer = new Timer();
 
       integrityTimer.schedule(
@@ -141,6 +154,7 @@ public class Urcb extends Rcb {
     // }
     if (integrityTimer != null) {
       integrityTimer.cancel();
+      integrityTimer = null;
     }
 
     enabled = false;

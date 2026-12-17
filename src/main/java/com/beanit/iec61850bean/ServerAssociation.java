@@ -81,7 +81,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -104,7 +103,6 @@ final class ServerAssociation {
 
   private static final WriteResponse.CHOICE writeSuccess = new WriteResponse.CHOICE();
   private static final int MAX_BUFFERED_REPORTS = 1000;
-  private static final Map<Brcb, BrcbState> brcbStates = new IdentityHashMap<>();
   private static String[] mmsFcs = {
     "MX", "ST", "CO", "CF", "DC", "SP", "SG", "RP", "LG", "BR", "GO", "GS", "SV", "SE", "EX", "SR",
     "OR", "BL"
@@ -147,6 +145,9 @@ final class ServerAssociation {
   }
 
   private static String convertToDataSetReference(ObjectName mmsObjectName) {
+    if (mmsObjectName == null) {
+      return null;
+    }
     if (mmsObjectName.getDomainSpecific() != null) {
       return mmsObjectName.getDomainSpecific().getDomainID().toString()
           + "/"
@@ -159,13 +160,11 @@ final class ServerAssociation {
   }
 
   private static BrcbState getBrcbState(Brcb brcb) {
-    synchronized (brcbStates) {
-      BrcbState state = brcbStates.get(brcb);
-      if (state == null) {
-        state = new BrcbState(brcb);
-        brcbStates.put(brcb, state);
+    synchronized (brcb) {
+      if (brcb.serverState == null) {
+        brcb.serverState = new BrcbState(brcb);
       }
-      return state;
+      return (BrcbState) brcb.serverState;
     }
   }
 
@@ -327,10 +326,16 @@ final class ServerAssociation {
           GetNameListRequest getNameListRequest = confirmedServiceRequest.getGetNameList();
           GetNameListResponse response = null;
 
-          if (getNameListRequest.getObjectClass().getBasicObjectClass() == null) {
+          if (getNameListRequest.getObjectClass() == null
+              || getNameListRequest.getObjectClass().getBasicObjectClass() == null) {
             throw new ServiceError(
                 ServiceError.FAILED_DUE_TO_COMMUNICATIONS_CONSTRAINT,
                 "Got an invalid MMS packet: ObjectClass was not selected in GetNameList request");
+          }
+          if (getNameListRequest.getObjectScope() == null) {
+            throw new ServiceError(
+                ServiceError.FAILED_DUE_TO_COMMUNICATIONS_CONSTRAINT,
+                "Got an invalid MMS packet: ObjectScope was not selected in GetNameList request");
           }
 
           long basicObjectClass =
@@ -442,10 +447,11 @@ final class ServerAssociation {
           rsvdUrcb.getResv().setValue(false);
         }
       }
-    }
-    synchronized (brcbStates) {
-      for (BrcbState state : brcbStates.values()) {
-        state.detach(this);
+      for (Brcb brcb : serverModel.getBrcbs()) {
+        BrcbState state = (BrcbState) brcb.serverState;
+        if (state != null) {
+          state.detach(this);
+        }
       }
     }
   }
@@ -598,6 +604,12 @@ final class ServerAssociation {
       getNameListResponse.setListOfIdentifier(listOfIden);
       getNameListResponse.setMoreFollows(new BerBoolean(false));
       return getNameListResponse;
+    }
+
+    if (getNameListRequest.getObjectScope().getDomainSpecific() == null) {
+      throw new ServiceError(
+          ServiceError.FAILED_DUE_TO_COMMUNICATIONS_CONSTRAINT,
+          "Got an invalid MMS packet: neither domain specific, vmd specific nor aa specific was selected");
     }
 
     String mmsDomainId = getNameListRequest.getObjectScope().getDomainSpecific().toString();
@@ -920,6 +932,12 @@ final class ServerAssociation {
 
   private ReadResponse handleGetDataValuesRequest(ReadRequest mmsReadRequest) throws ServiceError {
 
+    if (mmsReadRequest == null || mmsReadRequest.getVariableAccessSpecification() == null) {
+      throw new ServiceError(
+          ServiceError.FAILED_DUE_TO_COMMUNICATIONS_CONSTRAINT,
+          "handleGetDataValuesRequest: Got an invalid MMS packet");
+    }
+
     VariableAccessSpecification variableAccessSpecification =
         mmsReadRequest.getVariableAccessSpecification();
 
@@ -975,6 +993,12 @@ final class ServerAssociation {
     } else {
       logger.debug("Got a GetDataSetValues request.");
 
+      if (variableAccessSpecification.getVariableListName() == null) {
+        throw new ServiceError(
+            ServiceError.PARAMETER_VALUE_INCONSISTENT,
+            "handleGetDataSetValuesRequest: DataSet name incorrect");
+      }
+
       String dataSetReference =
           convertToDataSetReference(variableAccessSpecification.getVariableListName());
 
@@ -1026,8 +1050,8 @@ final class ServerAssociation {
     if (modelNode.getFc() == Fc.CO && modelNode.getName().equals("SBO")) {
       // if (modelNode.getName().equals("SBO")) {
       FcModelNode cdcParent = (FcModelNode) modelNode.getParent();
-      ModelNode ctlModelNode =
-          serverModel.findModelNode(cdcParent.getReference(), Fc.CF).getChild("ctlModel");
+      ModelNode ctlModelParent = serverModel.findModelNode(cdcParent.getReference(), Fc.CF);
+      ModelNode ctlModelNode = ctlModelParent == null ? null : ctlModelParent.getChild("ctlModel");
       if (ctlModelNode == null
           || !(ctlModelNode instanceof BdaInt8)
           || ((BdaInt8) ctlModelNode).getValue() != 2) {
@@ -1072,6 +1096,14 @@ final class ServerAssociation {
 
   private WriteResponse handleSetDataValuesRequest(WriteRequest mmsWriteRequest)
       throws ServiceError {
+
+    if (mmsWriteRequest == null
+        || mmsWriteRequest.getVariableAccessSpecification() == null
+        || mmsWriteRequest.getListOfData() == null) {
+      throw new ServiceError(
+          ServiceError.FAILED_DUE_TO_COMMUNICATIONS_CONSTRAINT,
+          "handleSetDataValuesRequest: Got an invalid MMS packet");
+    }
 
     VariableAccessSpecification variableAccessSpecification =
         mmsWriteRequest.getVariableAccessSpecification();
@@ -1129,9 +1161,26 @@ final class ServerAssociation {
       String dataSetRef =
           convertToDataSetReference(variableAccessSpecification.getVariableListName());
 
-      // TODO handle non-persisten DataSets too
+      if (dataSetRef == null) {
+        throw new ServiceError(
+            ServiceError.PARAMETER_VALUE_INCONSISTENT,
+            "handleSetDataValuesRequest: DataSet name incorrect");
+      }
 
       DataSet dataSet = serverModel.getDataSet(dataSetRef);
+      if (dataSet == null) {
+        dataSet = nonPersistentDataSets.get(dataSetRef);
+      }
+      if (dataSet == null) {
+        throw new ServiceError(
+            ServiceError.PARAMETER_VALUE_INCONSISTENT,
+            "handleSetDataValuesRequest: a DataSet with the given reference does not exist");
+      }
+      if (dataSet.getMembers().size() != listOfData.size()) {
+        throw new ServiceError(
+            ServiceError.PARAMETER_VALUE_INCONSISTENT,
+            "handleSetDataValuesRequest: number of data elements does not match DataSet size");
+      }
 
       Iterator<Data> mmsDataIterator = listOfData.iterator();
 
@@ -1166,7 +1215,10 @@ final class ServerAssociation {
       int[] numBdas) {
     int i;
     if (totalBdasToBeWritten.size() != 0) {
-      List<ServiceError> serviceErrors = serverSap.serverEventListener.write(totalBdasToBeWritten);
+      List<ServiceError> serviceErrors =
+          serverSap.serverEventListener == null
+              ? null
+              : serverSap.serverEventListener.write(totalBdasToBeWritten);
       ListIterator<WriteResponse.CHOICE> mmsResponseIterator = mmsResponseValues.listIterator();
       if (serviceErrors == null || serviceErrors.size() != totalBdasToBeWritten.size()) {
         while (mmsResponseIterator.hasNext()) {
@@ -1175,7 +1227,9 @@ final class ServerAssociation {
           }
         }
         for (BasicDataAttribute bda : totalBdasToBeWritten) {
-          bda.mirror.setValueFrom(bda);
+          if (bda.mirror != null) {
+            bda.mirror.setValueFrom(bda);
+          }
         }
       } else {
         i = -1;
@@ -1193,7 +1247,9 @@ final class ServerAssociation {
                     new DataAccessError(serviceErrorToMmsError(serviceError)));
                 mmsResponseIterator.set(writeResponseChoice);
               } else {
-                bda.mirror.setValueFrom(bda);
+                if (bda.mirror != null) {
+                  bda.mirror.setValueFrom(bda);
+                }
               }
             }
           }
@@ -1288,8 +1344,9 @@ final class ServerAssociation {
 
       if (nodeName.equals("Oper")) {
         FcModelNode cdcParent = (FcModelNode) modelNode.getParent();
+        ModelNode ctlModelParent = serverModel.findModelNode(cdcParent.getReference(), Fc.CF);
         ModelNode ctlModelNode =
-            serverModel.findModelNode(cdcParent.getReference(), Fc.CF).getChild("ctlModel");
+            ctlModelParent == null ? null : ctlModelParent.getChild("ctlModel");
         if (ctlModelNode == null || !(ctlModelNode instanceof BdaInt8)) {
           logger.warn("Operatring controle DO failed because ctlModel is not set.");
           // 3 indicates error "object_access_denied"
@@ -1536,7 +1593,14 @@ final class ServerAssociation {
     String nodeName = modelNode.getName();
 
     synchronized (state) {
+      boolean controlledByOther =
+          (state.reservedBy != null && state.reservedBy != this)
+              || (state.enabled && state.association != null && state.association != this);
+
       if (nodeName.equals("RptEna")) {
+        if (controlledByOther) {
+          return brcbWriteFailure(3);
+        }
         if (((BdaBoolean) valueCopy).getValue()) {
           if (brcb.dataSet == null) {
             logger.info("Client tried to enable BRCB even though there is no configured data set");
@@ -1545,12 +1609,15 @@ final class ServerAssociation {
           state.enable(this);
           ((BdaBoolean) modelNode).setValue(true);
         } else {
-          state.disable(this);
+          state.disable();
           ((BdaBoolean) modelNode).setValue(false);
         }
         return writeSuccess;
 
       } else if (nodeName.equals("ResvTms")) {
+        if (controlledByOther) {
+          return brcbWriteFailure(3);
+        }
         short resvTime = ((BdaInt16) valueCopy).getValue();
         if (state.reservedBy == null || state.reservedBy == this) {
           state.reservedBy = resvTime > 0 ? this : null;
@@ -1560,6 +1627,9 @@ final class ServerAssociation {
         return brcbWriteFailure(3);
 
       } else if (nodeName.equals("PurgeBuf")) {
+        if (controlledByOther) {
+          return brcbWriteFailure(3);
+        }
         if (((BdaBoolean) valueCopy).getValue()) {
           state.purge();
         }
@@ -1567,6 +1637,9 @@ final class ServerAssociation {
         return writeSuccess;
 
       } else if (nodeName.equals("EntryID")) {
+        if (controlledByOther) {
+          return brcbWriteFailure(3);
+        }
         state.applyEntryId(((BdaOctetString) valueCopy).getValue());
         ((BasicDataAttribute) modelNode).setValueFrom((BasicDataAttribute) valueCopy);
         return writeSuccess;
@@ -1617,7 +1690,9 @@ final class ServerAssociation {
         return writeSuccess;
 
       } else if (nodeName.equals("GI")) {
-        if (state.enabled && brcb.getTrgOps().isGeneralInterrogation()) {
+        if (state.enabled
+            && state.association == this
+            && brcb.getTrgOps().isGeneralInterrogation()) {
           state.generalInterrogation();
           ((BdaBoolean) modelNode).setValue(false);
           return writeSuccess;
@@ -1762,6 +1837,7 @@ final class ServerAssociation {
     final long timeOfEntry;
     final Map<FcModelNode, BdaReasonForInclusion> reasons;
     boolean bufOvfl;
+    boolean sent;
 
     BufferedReport(
         long entryId,
@@ -1807,6 +1883,7 @@ final class ServerAssociation {
     ScheduledFuture<?> bufTmFuture;
     Timer integrityTimer;
     long entryIdCounter;
+    long lastSentEntryId;
     boolean overflow;
 
     BrcbState(Brcb brcb) {
@@ -1814,6 +1891,7 @@ final class ServerAssociation {
     }
 
     synchronized void enable(ServerAssociation association) {
+      boolean newAssociation = this.association != association;
       this.association = association;
       if (listener == null) {
         listener = new BufferedReportListener(this);
@@ -1822,25 +1900,31 @@ final class ServerAssociation {
         registerListener();
         enabled = true;
       }
+      if (newAssociation) {
+        lastSentEntryId = 0;
+      }
       brcb.getRptEna().setValue(true);
       startIntegrityTimer();
       snapshotPendingReasons();
       trySend();
     }
 
-    synchronized void disable(ServerAssociation association) {
+    synchronized void disable() {
       enabled = false;
       unregisterListener();
       cancelTimers();
-      if (this.association == association) {
-        this.association = null;
-      }
     }
 
     synchronized void detach(ServerAssociation association) {
       cancelTimers();
       if (this.association == association) {
         this.association = null;
+        if (enabled) {
+          enabled = false;
+          unregisterListener();
+          brcb.getRptEna().setValue(false);
+        }
+        lastSentEntryId = 0;
       }
       if (reservedBy == association) {
         reservedBy = null;
@@ -1851,16 +1935,39 @@ final class ServerAssociation {
       bufferedReports.clear();
       pendingReasons.clear();
       overflow = false;
+      lastSentEntryId = 0;
       cancelBufferTimeTimer();
       brcb.getEntryId().setValue(new byte[8]);
+      brcb.getTimeOfEntry().setDefault();
     }
 
     synchronized void applyEntryId(byte[] entryId) {
       long requestedEntryId = decodeEntryId(entryId);
-      while (!bufferedReports.isEmpty()
-          && bufferedReports.peekFirst().entryId <= requestedEntryId) {
-        bufferedReports.pollFirst();
+      if (bufferedReports.isEmpty()) {
+        if (requestedEntryId > lastSentEntryId) {
+          overflow = true;
+          lastSentEntryId = requestedEntryId;
+        }
+        return;
       }
+
+      long oldestEntryId = bufferedReports.peekFirst().entryId;
+      long newestEntryId = bufferedReports.peekLast().entryId;
+
+      if (requestedEntryId == 0) {
+        lastSentEntryId = 0;
+      } else if (requestedEntryId < oldestEntryId) {
+        // The requested entry has already been acknowledged and removed. Keep newer entries.
+      } else if (requestedEntryId <= newestEntryId) {
+        while (!bufferedReports.isEmpty() && bufferedReports.peekFirst().entryId <= requestedEntryId) {
+          bufferedReports.pollFirst();
+        }
+        lastSentEntryId = requestedEntryId;
+      } else {
+        overflow = true;
+        lastSentEntryId = newestEntryId;
+      }
+      trySend();
     }
 
     synchronized void onEvent(BasicDataAttribute bda, boolean dchg, boolean qchg, boolean dupd) {
@@ -1964,8 +2071,15 @@ final class ServerAssociation {
 
     private void enqueue(BufferedReport report) {
       while (bufferedReports.size() >= MAX_BUFFERED_REPORTS) {
-        bufferedReports.pollFirst();
-        overflow = true;
+        BufferedReport dropped = bufferedReports.pollFirst();
+        if (dropped != null) {
+          if (!dropped.sent) {
+            overflow = true;
+          }
+          if (lastSentEntryId < dropped.entryId) {
+            lastSentEntryId = dropped.entryId;
+          }
+        }
       }
       if (overflow) {
         report.bufOvfl = true;
@@ -1989,17 +2103,20 @@ final class ServerAssociation {
         return;
       }
       ServerAssociation currentAssociation = association;
-      while (!bufferedReports.isEmpty()) {
-        BufferedReport report = bufferedReports.peekFirst();
+      for (BufferedReport report : bufferedReports) {
+        if (report.entryId <= lastSentEntryId) {
+          continue;
+        }
         MMSpdu mmsPdu = currentAssociation.buildBrcbReport(brcb, report);
         if (mmsPdu == null) {
-          bufferedReports.pollFirst();
+          lastSentEntryId = report.entryId;
           continue;
         }
         if (!currentAssociation.sendAnMmsPdu(mmsPdu)) {
           return;
         }
-        bufferedReports.pollFirst();
+        report.sent = true;
+        lastSentEntryId = report.entryId;
       }
     }
 
@@ -2176,6 +2293,12 @@ final class ServerAssociation {
 
     String dataSetReference = convertToDataSetReference(mmsGetNamedVarListAttReq);
 
+    if (dataSetReference == null) {
+      throw new ServiceError(
+          ServiceError.PARAMETER_VALUE_INAPPROPRIATE,
+          "DataSet name is incorrect.");
+    }
+
     DataSet dataSet;
 
     if (dataSetReference.startsWith("@")) {
@@ -2208,6 +2331,13 @@ final class ServerAssociation {
 
   private DefineNamedVariableListResponse handleCreateDataSetRequest(
       DefineNamedVariableListRequest mmsDefineNamedVariableListRequest) throws ServiceError {
+    if (mmsDefineNamedVariableListRequest == null
+        || mmsDefineNamedVariableListRequest.getListOfVariable() == null) {
+      throw new ServiceError(
+          ServiceError.PARAMETER_VALUE_INCONSISTENT,
+          "handleCreateDataSetRequest: invalid MMS request");
+    }
+
     String dataSetReference =
         convertToDataSetReference(mmsDefineNamedVariableListRequest.getVariableListName());
     if (dataSetReference == null) {
@@ -2222,7 +2352,13 @@ final class ServerAssociation {
     List<FcModelNode> dataSetMembers = new ArrayList<>(nameList.size());
 
     for (VariableDefs.SEQUENCE variableDef : nameList) {
-      dataSetMembers.add(serverModel.getNodeFromVariableDef(variableDef));
+      FcModelNode member = serverModel.getNodeFromVariableDef(variableDef);
+      if (member == null) {
+        throw new ServiceError(
+            ServiceError.INSTANCE_NOT_AVAILABLE,
+            "handleCreateDataSetRequest: a referenced model node does not exist");
+      }
+      dataSetMembers.add(member);
     }
 
     DataSet dataSet = new DataSet(dataSetReference, dataSetMembers, true);
@@ -2242,9 +2378,23 @@ final class ServerAssociation {
 
   private DeleteNamedVariableListResponse handleDeleteDataSetRequest(
       DeleteNamedVariableListRequest mmsDelNamVarListReq) throws ServiceError {
+    if (mmsDelNamVarListReq == null
+        || mmsDelNamVarListReq.getListOfVariableListName() == null
+        || mmsDelNamVarListReq.getListOfVariableListName().getObjectName() == null
+        || mmsDelNamVarListReq.getListOfVariableListName().getObjectName().isEmpty()) {
+      throw new ServiceError(
+          ServiceError.PARAMETER_VALUE_INCONSISTENT,
+          "handleDeleteDataSetRequest: invalid MMS request (No DataSet Name Specified)");
+    }
+
     String dataSetReference =
         convertToDataSetReference(
             mmsDelNamVarListReq.getListOfVariableListName().getObjectName().get(0));
+    if (dataSetReference == null) {
+      throw new ServiceError(
+          ServiceError.PARAMETER_VALUE_INCONSISTENT,
+          "handleDeleteDataSetRequest: invalid DataSet name");
+    }
 
     DeleteNamedVariableListResponse deleteNamedVariableListResponse =
         new DeleteNamedVariableListResponse();
