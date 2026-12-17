@@ -119,6 +119,7 @@ final class ServerAssociation {
   ScheduledExecutorService executor = null;
   HashMap<String, DataSet> nonPersistentDataSets = new HashMap<>();
   List<FcModelNode> selects = new ArrayList<>();
+  private final List<PendingCommandTermination> pendingCommandTerminations = new ArrayList<>();
   List<Urcb> rsvdURCBs = new ArrayList<>();
   private AcseAssociation acseAssociation = null;
   private int negotiatedMaxPduSize;
@@ -299,6 +300,8 @@ final class ServerAssociation {
         return;
       }
 
+      pendingCommandTerminations.clear();
+
       ConfirmedRequestPDU confirmedRequestPdu = mmsRequestPdu.getConfirmedRequestPDU();
       // Do not have to check whether confirmedRequestPdu is null because that was already done by
       // listenForMmsRequest()
@@ -424,6 +427,7 @@ final class ServerAssociation {
         if (!sendAnMmsPdu(mmsResponsePdu)) {
           return;
         }
+        flushPendingCommandTerminations();
       } catch (ServiceError e) {
         logger.warn(e.getMessage());
         if (!sendAnMmsPdu(createServiceErrorResponse(e, invokeId))) {
@@ -1130,6 +1134,7 @@ final class ServerAssociation {
       Iterator<Data> mmsDataIterator = listOfData.iterator();
 
       List<BasicDataAttribute> totalBdasToBeWritten = new ArrayList<>();
+      List<FcModelNode> requestedNodes = new ArrayList<>();
       int[] numBdas = new int[listOfData.size()];
 
       int i = -1;
@@ -1139,6 +1144,7 @@ final class ServerAssociation {
           Data mmsData = mmsDataIterator.next();
 
           FcModelNode modelNode = serverModel.getNodeFromVariableDef(variableDef);
+          requestedNodes.add(modelNode);
 
           if (modelNode == null) {
             // 10 indicates error "object-non-existent"
@@ -1153,6 +1159,7 @@ final class ServerAssociation {
         }
 
         writeAndFillMissingWriteResults(mmsResponseValues, totalBdasToBeWritten, numBdas);
+        addPendingCommandTerminations(requestedNodes, mmsResponseValues, listOfData);
       }
 
     } else if (variableAccessSpecification.getVariableListName() != null) {
@@ -1328,6 +1335,88 @@ final class ServerAssociation {
   // return writeSuccess;
   // }
 
+  private int getControlModel(FcModelNode controlDataObject) {
+    ModelNode ctlModelParent = serverModel.findModelNode(controlDataObject.getReference(), Fc.CF);
+    ModelNode ctlModelNode = ctlModelParent == null ? null : ctlModelParent.getChild("ctlModel");
+    if (ctlModelNode instanceof BdaInt8) {
+      return ((BdaInt8) ctlModelNode).getValue();
+    }
+    return -1;
+  }
+
+  private void addPendingCommandTerminations(
+      List<FcModelNode> requestedNodes,
+      List<WriteResponse.CHOICE> mmsResponseValues,
+      List<Data> requestData) {
+    for (int i = 0; i < requestedNodes.size(); i++) {
+      FcModelNode modelNode = requestedNodes.get(i);
+      if (modelNode == null
+          || modelNode.getFc() != Fc.CO
+          || !modelNode.getName().equals("Oper")
+          || i >= mmsResponseValues.size()
+          || i >= requestData.size()) {
+        continue;
+      }
+      WriteResponse.CHOICE response = mmsResponseValues.get(i);
+      if (response == null || response.getSuccess() == null) {
+        continue;
+      }
+      FcModelNode cdcParent = (FcModelNode) modelNode.getParent();
+      int ctlModel = getControlModel(cdcParent);
+      if (ctlModel != 3 && ctlModel != 4) {
+        continue;
+      }
+      if (ctlModel == 4) {
+        cdcParent.deselectAndRemove(this);
+      }
+      pendingCommandTerminations.add(
+          new PendingCommandTermination(cdcParent, requestData.get(i)));
+    }
+  }
+
+  private void flushPendingCommandTerminations() {
+    for (PendingCommandTermination termination : pendingCommandTerminations) {
+      MMSpdu mmsPdu = buildCommandTermination(termination);
+      if (mmsPdu != null && !sendAnMmsPdu(mmsPdu)) {
+        return;
+      }
+    }
+    pendingCommandTerminations.clear();
+  }
+
+  private MMSpdu buildCommandTermination(PendingCommandTermination termination) {
+    FcModelNode oper = (FcModelNode) termination.controlDataObject.getChild("Oper");
+    if (oper == null || termination.operData == null) {
+      return null;
+    }
+
+    InformationReport.ListOfAccessResult listOfAccessResult =
+        new InformationReport.ListOfAccessResult();
+    AccessResult accessResult = new AccessResult();
+    accessResult.setSuccess(termination.operData);
+    listOfAccessResult.getAccessResult().add(accessResult);
+
+    VariableDefs variableDefs = new VariableDefs();
+    variableDefs.getSEQUENCE().add(oper.getMmsVariableDef());
+
+    VariableAccessSpecification variableAccessSpecification = new VariableAccessSpecification();
+    variableAccessSpecification.setListOfVariable(variableDefs);
+
+    InformationReport informationReport = new InformationReport();
+    informationReport.setVariableAccessSpecification(variableAccessSpecification);
+    informationReport.setListOfAccessResult(listOfAccessResult);
+
+    UnconfirmedService unconfirmedService = new UnconfirmedService();
+    unconfirmedService.setInformationReport(informationReport);
+
+    UnconfirmedPDU unconfirmedPDU = new UnconfirmedPDU();
+    unconfirmedPDU.setService(unconfirmedService);
+
+    MMSpdu mmsPdu = new MMSpdu();
+    mmsPdu.setUnconfirmedPDU(unconfirmedPDU);
+    return mmsPdu;
+  }
+
   private WriteResponse.CHOICE getWriteResult(FcModelNode modelNode, Data mmsData) {
 
     WriteResponse.CHOICE writeResponse = new WriteResponse.CHOICE();
@@ -1341,27 +1430,25 @@ final class ServerAssociation {
 
     if (fc == Fc.CO) {
       String nodeName = modelNode.getName();
+      FcModelNode cdcParent = (FcModelNode) modelNode.getParent();
 
       if (nodeName.equals("Oper")) {
-        FcModelNode cdcParent = (FcModelNode) modelNode.getParent();
-        ModelNode ctlModelParent = serverModel.findModelNode(cdcParent.getReference(), Fc.CF);
-        ModelNode ctlModelNode =
-            ctlModelParent == null ? null : ctlModelParent.getChild("ctlModel");
-        if (ctlModelNode == null || !(ctlModelNode instanceof BdaInt8)) {
-          logger.warn("Operatring controle DO failed because ctlModel is not set.");
+        int ctlModel = getControlModel(cdcParent);
+        if (ctlModel == -1) {
+          logger.warn("Operating control DO failed because ctlModel is not set.");
           // 3 indicates error "object_access_denied"
           writeResponse.setFailure(new DataAccessError(3L));
           return writeResponse;
         }
 
-        int ctlModel = ((BdaInt8) ctlModelNode).getValue();
-
         /* Direct control with normal security (direct-operate) */
-        if (ctlModel == 1) {
+        /* Direct control with enhanced security (direct-operate) */
+        if (ctlModel == 1 || ctlModel == 3) {
           return null;
         }
         /* SBO control with normal security (operate-once or operate-many) */
-        else if (ctlModel == 2) {
+        /* SBO control with enhanced security (operate-once) */
+        else if (ctlModel == 2 || ctlModel == 4) {
           if (cdcParent.isSelectedBy(this)) {
             return null;
           } else {
@@ -1376,6 +1463,47 @@ final class ServerAssociation {
           writeResponse.setFailure(new DataAccessError(9L));
           return writeResponse;
         }
+      } else if (nodeName.equals("SBOw")) {
+        /* Select with value is only applicable to SBO control with enhanced security */
+        if (getControlModel(cdcParent) != 4) {
+          logger.warn(
+              "SelectWithValue failed because ctlModel is not \"sbo-with-enhanced-security\"");
+          // 3 indicates error "object_access_denied"
+          writeResponse.setFailure(new DataAccessError(3L));
+          return writeResponse;
+        }
+
+        FcModelNode sbowCopy = (FcModelNode) modelNode.copy();
+        try {
+          sbowCopy.setValueFromMmsDataObj(mmsData);
+        } catch (ServiceError e) {
+          writeResponse.setFailure(new DataAccessError(serviceErrorToMmsError(e)));
+          return writeResponse;
+        }
+
+        if (!cdcParent.select(this, serverSap.timer)) {
+          // 2 indicates error "temporarily-unavailable" (selected by another client)
+          writeResponse.setFailure(new DataAccessError(2L));
+          return writeResponse;
+        }
+        return writeSuccess;
+      } else if (nodeName.equals("Cancel")) {
+        int ctlModel = getControlModel(cdcParent);
+        if (ctlModel != 2 && ctlModel != 4) {
+          logger.warn("Cancel failed because ctlModel is not an SBO control model");
+          // 9 indicates error "object_access_unsupported"
+          writeResponse.setFailure(new DataAccessError(9L));
+          return writeResponse;
+        }
+        if (cdcParent.isSelected() && !cdcParent.isSelectedBy(this)) {
+          // 2 indicates error "temporarily-unavailable" (selected by another client)
+          writeResponse.setFailure(new DataAccessError(2L));
+          return writeResponse;
+        }
+        if (cdcParent.isSelectedBy(this)) {
+          cdcParent.deselectAndRemove(this);
+        }
+        return writeSuccess;
       } else {
         logger.warn(
             "SetDataValues failed because of the operation is not allowed yet: "
@@ -1828,6 +1956,17 @@ final class ServerAssociation {
     mmsPdu.setUnconfirmedPDU(unconfirmedPDU);
 
     return mmsPdu;
+  }
+
+  private static final class PendingCommandTermination {
+
+    final FcModelNode controlDataObject;
+    final Data operData;
+
+    PendingCommandTermination(FcModelNode controlDataObject, Data operData) {
+      this.controlDataObject = controlDataObject;
+      this.operData = operData;
+    }
   }
 
   private static final class BufferedReport {

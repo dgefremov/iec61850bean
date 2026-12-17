@@ -283,6 +283,45 @@ public class ClientServerITest extends Thread implements ServerEventListener, Cl
 
     clientAssociation.operate(switchPosAFcDo);
 
+    /* Direct control with enhanced security (PosB) */
+
+    FcModelNode switchPosBFcDo =
+        (FcModelNode) serverModel.findModelNode("ied1lDevice1/CSWI1.PosB", Fc.CO);
+
+    assertNotNull(switchPosBFcDo);
+
+    ((BdaBoolean) switchPosBFcDo.getChild("Oper").getChild("ctlVal")).setValue(true);
+
+    clientAssociation.operate(switchPosBFcDo);
+
+    /* SBO control with enhanced security (PosC) */
+
+    FcModelNode switchPosCFcDo =
+        (FcModelNode) serverModel.findModelNode("ied1lDevice1/CSWI1.PosC", Fc.CO);
+
+    assertNotNull(switchPosCFcDo);
+
+    ((BdaBoolean) switchPosCFcDo.getChild("SBOw").getChild("ctlVal")).setValue(true);
+    ((BdaBoolean) switchPosCFcDo.getChild("Oper").getChild("ctlVal")).setValue(true);
+
+    assertTrue(clientAssociation.selectWithValue(switchPosCFcDo));
+
+    clientAssociation.operate(switchPosCFcDo);
+
+    /* Cancel an enhanced-security selection */
+
+    assertTrue(clientAssociation.selectWithValue(switchPosCFcDo));
+
+    clientAssociation.cancel(switchPosCFcDo);
+
+    boolean operateRefused = false;
+    try {
+      clientAssociation.operate(switchPosCFcDo);
+    } catch (ServiceError e) {
+      operateRefused = true;
+    }
+    assertTrue(operateRefused);
+
     // -------------Test Reporting-Start-------------------
 
     Urcb urcb1 = serverModel.getUrcb("ied1lDevice1/LLN0.urcb101");

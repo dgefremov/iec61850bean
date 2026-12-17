@@ -46,6 +46,7 @@ import com.beanit.iec61850bean.internal.mms.asn1.GetNamedVariableListAttributesR
 import com.beanit.iec61850bean.internal.mms.asn1.GetNamedVariableListAttributesResponse;
 import com.beanit.iec61850bean.internal.mms.asn1.GetVariableAccessAttributesRequest;
 import com.beanit.iec61850bean.internal.mms.asn1.Identifier;
+import com.beanit.iec61850bean.internal.mms.asn1.InformationReport;
 import com.beanit.iec61850bean.internal.mms.asn1.InitiateRequestPDU;
 import com.beanit.iec61850bean.internal.mms.asn1.InitiateResponsePDU;
 import com.beanit.iec61850bean.internal.mms.asn1.Integer16;
@@ -65,6 +66,7 @@ import com.beanit.iec61850bean.internal.mms.asn1.UnconfirmedService;
 import com.beanit.iec61850bean.internal.mms.asn1.Unsigned32;
 import com.beanit.iec61850bean.internal.mms.asn1.VariableAccessSpecification;
 import com.beanit.iec61850bean.internal.mms.asn1.VariableDefs;
+import com.beanit.iec61850bean.internal.mms.asn1.VariableSpecification;
 import com.beanit.iec61850bean.internal.mms.asn1.WriteRequest;
 import com.beanit.iec61850bean.internal.mms.asn1.WriteRequest.ListOfData;
 import com.beanit.iec61850bean.internal.mms.asn1.WriteResponse;
@@ -103,6 +105,8 @@ public final class ClientAssociation {
       new ParameterSupportOptions(new byte[] {0x03, 0x05, (byte) 0xf1, 0x00});
   private final ClientReceiver clientReceiver;
   private final BlockingQueue<MMSpdu> incomingResponses = new LinkedBlockingQueue<>();
+  private final BlockingQueue<CommandTermination> commandTerminations =
+      new LinkedBlockingQueue<>();
   private final ReverseByteArrayOutputStream reverseOStream =
       new ReverseByteArrayOutputStream(500, true);
   ServerModel serverModel;
@@ -1882,9 +1886,100 @@ public final class ClientAssociation {
           "ModelNode needs to conain a child node named SBO in order to select");
     }
 
+    int ctlModel = getControlModel(controlDataObject);
+    if (ctlModel != -1 && ctlModel != 2) {
+      throw new IllegalArgumentException(
+          "Select without value is only applicable for ctlModel \"sbo-with-normal-security\"");
+    }
+
     getDataValues(sbo);
 
     return sbo.getValue().length != 0;
+  }
+
+  /**
+   * Performs the SelectWithValue ACSI Service of the control model on the given controllable Data
+   * Object (DO). This service is only applicable if the ctlModel Data Attribute is set to
+   * "sbo-with-enhanced-security" (4).
+   *
+   * <p>The control parameters ctlVal, origin, Test and Check are copied from the given control Data
+   * Object's "Oper" Data Attribute to its "SBOw" Data Attribute before the selection is requested.
+   * Set the desired control value in "Oper.ctlVal" before calling this function.
+   *
+   * @param controlDataObject needs to be a controllable Data Object that contains a Data Attribute
+   *     named "SBOw".
+   * @return true if the selection was successful. A ServiceError is thrown if the selection was
+   *     rejected by the server.
+   * @throws ServiceError if a ServiceError is returned by the server.
+   * @throws IOException if a fatal IO error occurs. The association object will be closed and can
+   *     no longer be used after this exception is thrown.
+   */
+  public boolean selectWithValue(FcModelNode controlDataObject) throws ServiceError, IOException {
+    ConstructedDataAttribute sbow;
+    try {
+      sbow = (ConstructedDataAttribute) controlDataObject.getChild("SBOw");
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "ModelNode needs to contain a child node named \"SBOw\" in order to select with value");
+    }
+
+    int ctlModel = getControlModel(controlDataObject);
+    if (ctlModel != -1 && ctlModel != 4) {
+      throw new IllegalArgumentException(
+          "SelectWithValue is only applicable for ctlModel \"sbo-with-enhanced-security\"");
+    }
+
+    copyControlValue(controlDataObject.getChild("Oper"), sbow);
+
+    ModelNode ctlNum = sbow.getChild("ctlNum");
+    if (ctlNum instanceof BdaInt8U) {
+      ((BdaInt8U) ctlNum).setValue((short) 1);
+    }
+    ModelNode timestamp = sbow.getChild("T");
+    if (timestamp instanceof BdaTimestamp) {
+      ((BdaTimestamp) timestamp).setInstant(Instant.now());
+    }
+
+    setDataValues(sbow);
+    return true;
+  }
+
+  /**
+   * Performs the Cancel ACSI Service on the given controllable Data Object (DO). This cancels an
+   * active selection. It is applicable to SBO control with normal or enhanced security.
+   *
+   * @param controlDataObject needs to be a controllable Data Object that contains a Data Attribute
+   *     named "Cancel".
+   * @throws ServiceError if a ServiceError is returned by the server.
+   * @throws IOException if a fatal IO error occurs. The association object will be closed and can
+   *     no longer be used after this exception is thrown.
+   */
+  public void cancel(FcModelNode controlDataObject) throws ServiceError, IOException {
+    ConstructedDataAttribute cancel;
+    try {
+      cancel = (ConstructedDataAttribute) controlDataObject.getChild("Cancel");
+    } catch (Exception e) {
+      throw new IllegalArgumentException(
+          "ModelNode needs to contain a child node named \"Cancel\" in order to cancel");
+    }
+
+    int ctlModel = getControlModel(controlDataObject);
+    if (ctlModel != -1 && ctlModel != 2 && ctlModel != 4) {
+      throw new IllegalArgumentException("Cancel is only applicable to SBO control models");
+    }
+
+    copyControlValue(controlDataObject.getChild("Oper"), cancel);
+
+    ModelNode ctlNum = cancel.getChild("ctlNum");
+    if (ctlNum instanceof BdaInt8U) {
+      ((BdaInt8U) ctlNum).setValue((short) 1);
+    }
+    ModelNode timestamp = cancel.getChild("T");
+    if (timestamp instanceof BdaTimestamp) {
+      ((BdaTimestamp) timestamp).setInstant(Instant.now());
+    }
+
+    setDataValues(cancel);
   }
 
   /**
@@ -1927,10 +2022,216 @@ public final class ClientAssociation {
       throw new IllegalArgumentException("ModelNode needs to conain a child node named \"Oper\".");
     }
 
+    int ctlModel = getControlModel(controlDataObject);
+
     ((BdaInt8U) oper.getChild("ctlNum")).setValue((short) 1);
     ((BdaTimestamp) oper.getChild("T")).setInstant(Instant.now());
 
     setDataValues(oper);
+
+    if (ctlModel == 3 || ctlModel == 4) {
+      waitForCommandTermination(controlDataObject);
+    }
+  }
+
+  private int getControlModel(FcModelNode controlDataObject) {
+    if (serverModel == null) {
+      return -1;
+    }
+    ModelNode ctlModelParent = serverModel.findModelNode(controlDataObject.getReference(), Fc.CF);
+    ModelNode ctlModelNode = ctlModelParent == null ? null : ctlModelParent.getChild("ctlModel");
+    if (ctlModelNode instanceof BdaInt8) {
+      return ((BdaInt8) ctlModelNode).getValue();
+    }
+    return -1;
+  }
+
+  private static void copyControlValue(ModelNode source, ModelNode target) {
+    if (source == null || target == null) {
+      return;
+    }
+    if (source instanceof BasicDataAttribute && target instanceof BasicDataAttribute) {
+      ((BasicDataAttribute) target).setValueFrom((BasicDataAttribute) source);
+      return;
+    }
+    for (ModelNode child : source) {
+      copyControlValue(child, target.getChild(child.getName()));
+    }
+  }
+
+  private static String getControlVariableItemId(
+      FcModelNode controlDataObject, String childName) {
+    try {
+      FcModelNode child = (FcModelNode) controlDataObject.getChild(childName);
+      ObjectName.DomainSpecific domainSpecific =
+          child.getMmsVariableDef().getVariableSpecification().getName().getDomainSpecific();
+      if (domainSpecific != null) {
+        return domainSpecific.getItemID().toString();
+      }
+    } catch (Exception e) {
+      // ignore
+    }
+    return null;
+  }
+
+  private static String getControlVariableCtlObj(
+      FcModelNode controlDataObject, String childName) {
+    try {
+      FcModelNode child = (FcModelNode) controlDataObject.getChild(childName);
+      ObjectName.DomainSpecific domainSpecific =
+          child.getMmsVariableDef().getVariableSpecification().getName().getDomainSpecific();
+      if (domainSpecific != null) {
+        return domainSpecific.getDomainID().toString() + "/" + domainSpecific.getItemID();
+      }
+    } catch (Exception e) {
+      // ignore
+    }
+    return null;
+  }
+
+  private void waitForCommandTermination(FcModelNode controlDataObject) throws ServiceError {
+    String expectedItemId = getControlVariableItemId(controlDataObject, "Oper");
+    String expectedCtlObj = getControlVariableCtlObj(controlDataObject, "Oper");
+    long remaining = responseTimeout;
+    long deadline = remaining == 0 ? Long.MAX_VALUE : System.currentTimeMillis() + remaining;
+
+    while (true) {
+      CommandTermination termination;
+      try {
+        if (deadline == Long.MAX_VALUE) {
+          termination = commandTerminations.take();
+        } else {
+          remaining = deadline - System.currentTimeMillis();
+          if (remaining <= 0) {
+            throw new ServiceError(ServiceError.TIMEOUT, "no command termination received");
+          }
+          termination = commandTerminations.poll(remaining, TimeUnit.MILLISECONDS);
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new ServiceError(
+            ServiceError.TIMEOUT, "interrupted while waiting for command termination");
+      }
+
+      if (termination == null) {
+        throw new ServiceError(ServiceError.TIMEOUT, "no command termination received");
+      }
+      if (!termination.matches(expectedItemId, expectedCtlObj)) {
+        continue;
+      }
+      if (!termination.isPositive()) {
+        throw new ServiceError(
+            ServiceError.FAILED_DUE_TO_SERVER_CONSTRAINT,
+            "CommandTermination reported error "
+                + termination.error
+                + " with addCause "
+                + termination.addCause);
+      }
+      return;
+    }
+  }
+
+  private void processCommandTermination(InformationReport informationReport) {
+    VariableAccessSpecification variableAccessSpecification =
+        informationReport.getVariableAccessSpecification();
+    if (variableAccessSpecification == null
+        || variableAccessSpecification.getListOfVariable() == null
+        || informationReport.getListOfAccessResult() == null) {
+      return;
+    }
+
+    List<VariableDefs.SEQUENCE> variables =
+        variableAccessSpecification.getListOfVariable().getSEQUENCE();
+    List<AccessResult> results =
+        informationReport.getListOfAccessResult().getAccessResult();
+
+    for (int i = 0; i < variables.size() && i < results.size(); i++) {
+      VariableSpecification variableSpecification = variables.get(i).getVariableSpecification();
+      if (variableSpecification == null || variableSpecification.getName() == null) {
+        continue;
+      }
+      ObjectName name = variableSpecification.getName();
+      if (name.getVmdSpecific() != null
+          && "LastApplError".equals(name.getVmdSpecific().toString())) {
+        AccessResult accessResult = results.get(i);
+        if (accessResult.getSuccess() != null) {
+          CommandTermination termination =
+              CommandTermination.fromLastApplError(accessResult.getSuccess());
+          if (termination != null) {
+            commandTerminations.add(termination);
+          }
+        }
+        return;
+      }
+    }
+
+    for (int i = 0; i < variables.size() && i < results.size(); i++) {
+      VariableSpecification variableSpecification = variables.get(i).getVariableSpecification();
+      if (variableSpecification == null || variableSpecification.getName() == null) {
+        continue;
+      }
+      ObjectName.DomainSpecific domainSpecific =
+          variableSpecification.getName().getDomainSpecific();
+      if (domainSpecific == null) {
+        continue;
+      }
+      String itemId = domainSpecific.getItemID().toString();
+      if (itemId.endsWith("$Oper")) {
+        commandTerminations.add(CommandTermination.positive(itemId));
+        return;
+      }
+    }
+  }
+
+  private static final class CommandTermination {
+
+    private final String itemId;
+    private final String ctlObj;
+    private final int error;
+    private final int addCause;
+
+    private CommandTermination(String itemId, String ctlObj, int error, int addCause) {
+      this.itemId = itemId;
+      this.ctlObj = ctlObj;
+      this.error = error;
+      this.addCause = addCause;
+    }
+
+    static CommandTermination positive(String itemId) {
+      return new CommandTermination(itemId, null, 0, 0);
+    }
+
+    static CommandTermination fromLastApplError(Data data) {
+      Data.Structure structure = data.getStructure();
+      if (structure == null || structure.getData().size() < 5) {
+        return null;
+      }
+      List<Data> components = structure.getData();
+      String ctlObj =
+          components.get(0).getVisibleString() == null
+              ? null
+              : components.get(0).getVisibleString().toString();
+      int error =
+          components.get(1).getInteger() == null
+              ? -1
+              : components.get(1).getInteger().value.intValue();
+      int addCause =
+          components.get(4).getInteger() == null
+              ? -1
+              : components.get(4).getInteger().value.intValue();
+      return new CommandTermination(null, ctlObj, error, addCause);
+    }
+
+    boolean isPositive() {
+      return itemId != null || (error == 0 && addCause == 0);
+    }
+
+    boolean matches(String expectedItemId, String expectedCtlObj) {
+      if (itemId != null) {
+        return itemId.equals(expectedItemId);
+      }
+      return ctlObj != null && ctlObj.equals(expectedCtlObj);
+    }
   }
 
   public boolean isOpen() {
@@ -1983,14 +2284,12 @@ public final class ClientAssociation {
           }
 
           if (decodedResponsePdu.getUnconfirmedPDU() != null) {
-            if (decodedResponsePdu
-                    .getUnconfirmedPDU()
-                    .getService()
-                    .getInformationReport()
-                    .getVariableAccessSpecification()
-                    .getListOfVariable()
-                != null) {
-              // Discarding LastApplError Report
+            InformationReport informationReport =
+                decodedResponsePdu.getUnconfirmedPDU().getService().getInformationReport();
+            if (informationReport.getVariableAccessSpecification() != null
+                && informationReport.getVariableAccessSpecification().getListOfVariable()
+                    != null) {
+              processCommandTermination(informationReport);
             } else {
               if (reportListener != null) {
                 final Report report = processReport(decodedResponsePdu);
